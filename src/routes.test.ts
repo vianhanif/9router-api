@@ -173,4 +173,47 @@ describe('POST /v1/responses', () => {
     expect(res.status).not.toBe(404);
     expect(mockedSupervisedHandleChat).toHaveBeenCalledTimes(1);
   });
+
+  it('early-flushes SSE headers before the body finishes uploading (524 guard)', async () => {
+    const err = Object.assign(new Error('no active credentials for provider'), { status: 401 });
+    mockedSupervisedHandleChat.mockRejectedValue(err as any);
+
+    const { default: http } = await import('node:http');
+    const server = app.listen(0);
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const seen = await new Promise<{ status?: number; contentType?: string; firstChunk?: string }>(
+        (resolve) => {
+          const req = http.request(
+            { port, method: 'POST', path: '/v1/responses', headers: { 'Content-Type': 'application/json' } },
+            (res) => {
+              const captured = {
+                status: res.statusCode,
+                contentType: String(res.headers['content-type'] || ''),
+                firstChunk: undefined as string | undefined,
+              };
+              res.once('data', (chunk) => {
+                captured.firstChunk = chunk.toString();
+                resolve(captured); // headers arrived while the body is still open
+                req.end('"tail":1}'); // now finish the upload
+              });
+              res.on('data', () => {});
+              res.on('error', () => {});
+            },
+          );
+          req.on('error', () => {});
+          // "stream":true is already in this prefix; the rest arrives only after
+          // we have observed the early response.
+          req.write('{"model":"gpt-4o","input":"ping","stream":true,');
+        },
+      );
+
+      expect(seen.status).toBe(200);
+      expect(seen.contentType).toContain('text/event-stream');
+      expect(seen.firstChunk).toContain(': ping');
+    } finally {
+      server.close();
+    }
+  });
 });

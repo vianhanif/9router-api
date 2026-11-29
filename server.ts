@@ -71,6 +71,46 @@ app.use((req, res, next) => {
   next();
 });
 
+// Early SSE flush: Cloudflare's 524 fires when the origin returns no response
+// headers within 100s, but a slow client upload can burn that budget before the
+// body is even parsed (measured: p95 66s upload, some clients at 2 KB/s). When
+// the body declares "stream":true we flush 200 + an SSE comment on arrival so
+// the edge timer stops; every later error is delivered as an SSE frame instead
+// of an HTTP status. Set EARLY_SSE_FLUSH=off to disable.
+const EARLY_SSE_FLUSH = process.env.EARLY_SSE_FLUSH !== 'off';
+const EARLY_SCAN_BYTES = 64 * 1024;
+
+app.use((req, res, next) => {
+  if (!EARLY_SSE_FLUSH || req.method !== 'POST' || !req.path.startsWith('/v1/')) return next();
+  let head = '';
+  let scanning = true;
+  const onData = (chunk) => {
+    if (!scanning) return;
+    head += chunk.toString('utf8');
+    if (head.length > EARLY_SCAN_BYTES) {
+      scanning = false;
+      if (head.length > EARLY_SCAN_BYTES * 2) head = '';
+      return;
+    }
+    if (!/"stream"\s*:\s*true/.test(head)) return;
+    scanning = false;
+    req.off('data', onData);
+    try {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+      res.write(': ping\n\n');
+      res._earlyFlushed = true;
+      console.log(`[req] ${JSON.stringify({ evt: 'early_flush', path: req.path })}`);
+    } catch (e) { console.log(`[req] ${JSON.stringify({ evt: 'early_flush_failed', err: String(e && e.message) })}`); }
+  };
+  req.on('data', onData);
+  req.on('end', () => req.off('data', onData));
+  next();
+});
+
 // Parse JSON bodies
 app.use(express.json({ limit: '50mb' }));
 
@@ -222,8 +262,11 @@ const wrapExpressRequest = async (req, res, handler) => {
       // It's a Response object (streaming or otherwise)
       const contentType = response.headers?.get?.('content-type') || 'application/json';
       const status = response.status || 200;
-      
-      res.status(status).setHeader('Content-Type', contentType);
+      const earlyFlushed = res._earlyFlushed === true;
+
+      // Headers may already be on the wire from the early-flush shim; re-setting
+      // them would throw ERR_HTTP_HEADERS_SENT.
+      if (!earlyFlushed) res.status(status).setHeader('Content-Type', contentType);
       
       // Check if it's a streaming response
       if (contentType.includes('text/event-stream')) {
@@ -287,15 +330,25 @@ const wrapExpressRequest = async (req, res, handler) => {
         // Non-streaming response - return as JSON or text
         const text = await response.text();
         reqLog('json_response', { status });
-        try {
-          res.json(JSON.parse(text));
-        } catch {
-          res.send(text);
+        if (earlyFlushed) {
+          // Headers already committed as SSE by the early-flush shim, so the
+          // payload has to travel as an event, not as an HTTP body.
+          try { res.write(`data: ${text}\n\n`); res.end(); } catch { /* socket gone */ }
+        } else {
+          try {
+            res.json(JSON.parse(text));
+          } catch {
+            res.send(text);
+          }
         }
       }
     } else {
       // Fallback: return as-is
-      res.json(response);
+      if (res._earlyFlushed) {
+        try { res.write(`data: ${JSON.stringify(response)}\n\n`); res.end(); } catch { /* socket gone */ }
+      } else {
+        res.json(response);
+      }
     }
   } catch (error) {
     const errInfo = classifyError(error);
@@ -303,6 +356,15 @@ const wrapExpressRequest = async (req, res, handler) => {
     console.error('[Server Error]', error);
     if (abortController.signal.aborted || res.writableEnded) return; // client gone
     const { status, type, code, message } = errInfo;
+    if (res._earlyFlushed) {
+      // Status is already 200 on the wire — surface the failure as an SSE event
+      // so streaming clients still see a structured error.
+      try {
+        res.write(`data: ${JSON.stringify({ error: { message, type, code, param: null } })}\n\n`);
+        res.end();
+      } catch { /* socket gone */ }
+      return;
+    }
     try {
       res.status(status).json({
         error: { message, type, code, param: null },
