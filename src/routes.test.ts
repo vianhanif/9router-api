@@ -183,8 +183,9 @@ describe('POST /v1/responses', () => {
     const port = (server.address() as { port: number }).port;
 
     try {
-      const seen = await new Promise<{ status?: number; contentType?: string; firstChunk?: string }>(
+      const seen = await new Promise<{ status?: number; contentType?: string; firstChunk?: string; rest?: string; earlyBeforeTail?: boolean }>(
         (resolve) => {
+          let tailSent = false;
           const req = http.request(
             { port, method: 'POST', path: '/v1/responses', headers: { 'Content-Type': 'application/json' } },
             (res) => {
@@ -192,13 +193,17 @@ describe('POST /v1/responses', () => {
                 status: res.statusCode,
                 contentType: String(res.headers['content-type'] || ''),
                 firstChunk: undefined as string | undefined,
+                rest: '',
+                earlyBeforeTail: false,
               };
               res.once('data', (chunk) => {
                 captured.firstChunk = chunk.toString();
-                resolve(captured); // headers arrived while the body is still open
-                req.end('"tail":1}'); // now finish the upload
+                captured.earlyBeforeTail = !tailSent; // headers beat the upload
+                req.end('"tail":1}');
+                tailSent = true;
               });
-              res.on('data', () => {});
+              res.on('data', (c) => { captured.rest += c.toString(); });
+              res.on('end', () => resolve(captured));
               res.on('error', () => {});
             },
           );
@@ -209,9 +214,13 @@ describe('POST /v1/responses', () => {
         },
       );
 
+      expect(seen.earlyBeforeTail).toBe(true);
       expect(seen.status).toBe(200);
       expect(seen.contentType).toContain('text/event-stream');
       expect(seen.firstChunk).toContain(': ping');
+      // Auth failure must reach the client as an SSE frame, and the response must
+      // close cleanly (regression: CORS ran after the flush -> ERR_HTTP_HEADERS_SENT).
+      expect(`${seen.firstChunk}${seen.rest}`).toContain('authentication_error');
     } finally {
       server.close();
     }
