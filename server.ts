@@ -170,6 +170,18 @@ const wrapExpressRequest = async (req, res, handler) => {
     if (!res.writableEnded) abortController.abort();
   });
 
+  // Latency instrumentation: Cloudflare 524s mean the edge saw no response
+  // headers for 100s. Node only flushes headers on the first body write, so
+  // ms-to-first-write is the number that has to stay under 100000.
+  const startedAt = Date.now();
+  let firstWriteMs = null;
+  let streamedChunks = 0;
+  const reqLog = (evt, extra = {}) => {
+    try {
+      console.log(`[req] ${JSON.stringify({ evt, path: req.originalUrl, ms: Date.now() - startedAt, ...extra })}`);
+    } catch { /* logging must never break the request */ }
+  };
+
   try {
     // Create a Web API Request-like object from Express request
     const webRequest = {
@@ -194,6 +206,7 @@ const wrapExpressRequest = async (req, res, handler) => {
       
       // Check if it's a streaming response
       if (contentType.includes('text/event-stream')) {
+        reqLog('headers_sent', { status, streaming: true });
         // Stream the response body
         const reader = response.body?.getReader();
         if (reader) {
@@ -209,6 +222,13 @@ const wrapExpressRequest = async (req, res, handler) => {
             while (true) {
               const { done, value } = await reader.read();
               if (done) break;
+              if (firstWriteMs === null) {
+                firstWriteMs = Date.now() - startedAt;
+                let inChars = 0;
+                try { inChars = JSON.stringify(req.body ?? '').length; } catch { /* body not serialisable */ }
+                reqLog('first_byte', { ttfb_ms: firstWriteMs, in_chars: inChars });
+              }
+              streamedChunks++;
               res.write(value);
             }
           } catch (streamError) {
@@ -231,14 +251,21 @@ const wrapExpressRequest = async (req, res, handler) => {
             }
           } finally {
             abortController.signal.removeEventListener('abort', onAbort);
+            reqLog('stream_end', {
+              chunks: streamedChunks,
+              first_byte_ms: firstWriteMs,
+              aborted: abortController.signal.aborted,
+            });
             try { res.end(); } catch { /* socket already closed */ }
           }
         } else {
+          reqLog('stream_end', { chunks: 0, aborted: abortController.signal.aborted });
           res.end();
         }
       } else {
         // Non-streaming response - return as JSON or text
         const text = await response.text();
+        reqLog('json_response', { status });
         try {
           res.json(JSON.parse(text));
         } catch {
@@ -250,9 +277,11 @@ const wrapExpressRequest = async (req, res, handler) => {
       res.json(response);
     }
   } catch (error) {
+    const errInfo = classifyError(error);
+    reqLog('error', { code: errInfo.code });
     console.error('[Server Error]', error);
     if (abortController.signal.aborted || res.writableEnded) return; // client gone
-    const { status, type, code, message } = classifyError(error);
+    const { status, type, code, message } = errInfo;
     try {
       res.status(status).json({
         error: { message, type, code, param: null },
