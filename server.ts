@@ -57,8 +57,29 @@ initConsoleLogCapture();
 // Headroom /v1/compress shim (must run after the open-sse fetch patch above)
 initHeadroomCompressShim();
 
+// Request-arrival instrumentation: Cloudflare's 100s clock starts when the edge
+// receives the request, but Express only reaches the handlers after the body is
+// uploaded and parsed. Log the arrival wall-clock and body-parse duration so a
+// 524 can be split into "never reached origin" (no arrival line) vs "arrived and
+// hung" (arrival line, no first_byte).
+app.use((req, res, next) => {
+  req._t0 = Date.now();
+  if (req.method === 'POST' && req.path.startsWith('/v1/')) {
+    const cl = req.get('content-length');
+    console.log(`[req] ${JSON.stringify({ evt: 'arrival', path: req.path, content_length: cl ? Number(cl) : null, encoding: req.get('content-encoding') ?? null })}`);
+  }
+  next();
+});
+
 // Parse JSON bodies
 app.use(express.json({ limit: '50mb' }));
+
+app.use((req, res, next) => {
+  if (req._t0 && req.method === 'POST' && req.path.startsWith('/v1/')) {
+    console.log(`[req] ${JSON.stringify({ evt: 'body_parsed', path: req.path, upload_ms: Date.now() - req._t0 })}`);
+  }
+  next();
+});
 
 // CORS middleware
 app.use((req, res, next) => {
@@ -170,10 +191,10 @@ const wrapExpressRequest = async (req, res, handler) => {
     if (!res.writableEnded) abortController.abort();
   });
 
-  // Latency instrumentation: Cloudflare 524s mean the edge saw no response
-  // headers for 100s. Node only flushes headers on the first body write, so
-  // ms-to-first-write is the number that has to stay under 100000.
-  const startedAt = Date.now();
+  // Latency instrumentation: Cloudflare's 100s clock starts at edge receipt, so
+  // measure from the earliest timestamp we have (req._t0 set by the arrival
+  // middleware, before body parsing) rather than from here.
+  const startedAt = req._t0 ?? Date.now();
   let firstWriteMs = null;
   let streamedChunks = 0;
   const reqLog = (evt, extra = {}) => {
