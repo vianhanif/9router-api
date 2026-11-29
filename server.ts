@@ -88,22 +88,23 @@ app.use((req, res, next) => {
 // the edge timer stops; every later error is delivered as an SSE frame instead
 // of an HTTP status. Set EARLY_SSE_FLUSH=off to disable.
 const EARLY_SSE_FLUSH = process.env.EARLY_SSE_FLUSH !== 'off';
-const EARLY_SCAN_BYTES = 64 * 1024;
+const EARLY_CARRY_BYTES = 32; // overlap so a marker split across chunks still matches
 
 app.use((req, res, next) => {
   if (!EARLY_SSE_FLUSH || req.method !== 'POST' || !req.path.startsWith('/v1/')) return next();
-  let head = '';
-  let scanning = true;
+  let carry = '';
+  let active = true;
   const onData = (chunk) => {
-    if (!scanning) return;
-    head += chunk.toString('utf8');
-    if (head.length > EARLY_SCAN_BYTES) {
-      scanning = false;
-      if (head.length > EARLY_SCAN_BYTES * 2) head = '';
+    if (!active) return;
+    // Scan the WHOLE body, not just a prefix: "stream":true typically sits after
+    // a multi-megabyte `messages` array. Only a small carry is retained, so this
+    // is O(chunk) per event rather than O(body).
+    const slice = carry + chunk.toString('utf8');
+    if (!/"stream"\s*:\s*true/.test(slice)) {
+      carry = slice.slice(-EARLY_CARRY_BYTES);
       return;
     }
-    if (!/"stream"\s*:\s*true/.test(head)) return;
-    scanning = false;
+    active = false;
     req.off('data', onData);
     try {
       res.statusCode = 200;
