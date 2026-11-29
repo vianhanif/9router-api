@@ -225,4 +225,42 @@ describe('POST /v1/responses', () => {
       server.close();
     }
   });
+
+  it('detects stream:true late in a multi-megabyte body (regression: 0.8% coverage)', async () => {
+    mockedSupervisedHandleChat.mockRejectedValue(Object.assign(new Error('nope'), { status: 401 }) as any);
+
+    const { default: http } = await import('node:http');
+    const server = app.listen(0);
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const pad = 'z'.repeat(200_000);
+      const seen = await new Promise<{ status?: number; contentType?: string; firstChunk?: string }>((resolve) => {
+        const req = http.request(
+          { port, method: 'POST', path: '/v1/responses', headers: { 'Content-Type': 'application/json' } },
+          (res) => {
+            res.once('data', (chunk) => {
+              resolve({
+                status: res.statusCode,
+                contentType: String(res.headers['content-type'] || ''),
+                firstChunk: chunk.toString(),
+              });
+              req.end('}');
+            });
+            res.on('data', () => {});
+            res.on('error', () => {});
+          },
+        );
+        req.on('error', () => {});
+        // real payloads put "stream":true AFTER the huge messages array
+        req.write(`{"model":"gpt-4o","messages":[{"content":"${pad}"}],"stream":true`);
+      });
+
+      expect(seen.status).toBe(200);
+      expect(seen.contentType).toContain('text/event-stream');
+      expect(seen.firstChunk).toContain(': ping');
+    } finally {
+      server.close();
+    }
+  });
 });
