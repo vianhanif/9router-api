@@ -57,6 +57,16 @@ initConsoleLogCapture();
 // Headroom /v1/compress shim (must run after the open-sse fetch patch above)
 initHeadroomCompressShim();
 
+// CORS middleware — MUST run before the early-flush shim: it calls res.header(),
+// which throws ERR_HTTP_HEADERS_SENT once a stream response has been committed.
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', '*');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.header('Access-Control-Allow-Headers', '*');
+  if (req.method === 'OPTIONS') return res.sendStatus(200);
+  next();
+});
+
 // Request-arrival instrumentation: Cloudflare's 100s clock starts when the edge
 // receives the request, but Express only reaches the handlers after the body is
 // uploaded and parsed. Log the arrival wall-clock and body-parse duration so a
@@ -121,14 +131,8 @@ app.use((req, res, next) => {
   next();
 });
 
-// CORS middleware
-app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
-  res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.header('Access-Control-Allow-Headers', '*');
-  if (req.method === 'OPTIONS') return res.sendStatus(200);
-  next();
-});
+// CORS runs above, before body parsing — keeping it here would break early-flushed
+// streams (res.header throws after headers are committed).
 
 // === Health & Status ===
 
