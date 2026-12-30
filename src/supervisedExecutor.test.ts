@@ -119,14 +119,15 @@ describe('supervisedHandleChat', () => {
 
   it('should reject with ttft_timeout when handleChat never resolves (TTFT hang guard)', async () => {
     vi.stubEnv('SUPERVISED_REQUEST_TIMEOUT_MS', '100');
+    const callsBefore = vi.mocked(exports.handleChat).mock.calls.length;
     vi.mocked(exports.handleChat).mockImplementation(() => new Promise(() => {}));
 
     await expect(supervisedHandleChat(plainReq())).rejects.toMatchObject({
       code: 'ttft_timeout',
       status: 503,
     });
-    // Retry logic ran: the hang was attempted twice before bubbling up.
-    expect(vi.mocked(exports.handleChat).mock.calls.length).toBeGreaterThanOrEqual(2);
+    // Fail fast: ttft_timeout is not retried (combo router falls back instead).
+    expect(vi.mocked(exports.handleChat).mock.calls.length).toBe(callsBefore + 1);
   });
 
   it('should stop quietly on client abort (no error frame, no stall)', async () => {

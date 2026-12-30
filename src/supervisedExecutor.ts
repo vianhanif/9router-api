@@ -314,5 +314,9 @@ function isRetryableError(error: unknown): boolean {
   const name = String((error as Error).name || '').toLowerCase();
   const code = String((error as any)?.code || '').toLowerCase();
   if (msg.includes('unauthorized') || msg.includes('forbidden')) return false;
+  // ttft_timeout is deterministic for a slow upstream on a given model:
+  // retrying the same request just burns another full timeout. Fail fast so
+  // the combo router can fall back to the next model immediately.
+  if (code === 'ttft_timeout') return false;
   return true;
 }
