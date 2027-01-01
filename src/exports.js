@@ -45,11 +45,12 @@ export {
 export { handleJsonRpc } from '@/lib/mcp/gateway/handler.js';
 
 export {
-  DEFAULT_HEADROOM_URL,
   isLoopbackHeadroomUrl,
   findPython310,
   probeProxyRunning,
 } from '@/lib/headroom/detect.js';
+
+export { DEFAULT_HEADROOM_URL } from '@/lib/db/repos/settingsRepo.js';
 
 // open-sse core
 export { getExecutor, hasSpecializedExecutor } from 'open-sse/index.js';
